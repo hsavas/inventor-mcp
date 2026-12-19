@@ -14,6 +14,7 @@ models/
 tests/*
 !tests/functional_test.py
 !tests/check_single_instance.py
+!tests/test_connection.py
 
 # Build artifacts / screenshots / scratch
 *.mcpb
