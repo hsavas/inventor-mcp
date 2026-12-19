@@ -51,17 +51,33 @@ The server communicates over stdio, as expected by MCP clients such as Claude De
 .venv\Scripts\python.exe inventor_mcp.py
 ```
 
-Starting the server does **not** start Inventor. On the first tool call it attaches to an already running Inventor (including one you opened yourself); only if none is running does it launch a single instance, guarded by a machine-wide lock so that several server processes or threads never open duplicate copies.
+Starting the server does **not** start Inventor. Tools first look for a running instance in the Windows Running Object Table (ROT). By default, if no instance is visible, the server checks again under a session-local mutex before attempting one launch. An instance running in another context can be invisible to the server.
 
 ### Environment variables
 
 | Variable | Effect |
 |---|---|
+| `INVENTOR_MCP_ATTACH_ONLY=1` | Only connect to a running Inventor. Accepts `1`, `true` or `yes` (case insensitive). Unset by default. |
 | `INVENTOR_MCP_DISABLE_SCRIPT=1` | Do not register `inventor_run_script`. |
 | `INVENTOR_MCP_TRACE=<path.jsonl>` | Append every tool call (arguments, result, duration) to a JSONL file. Long string arguments and results are truncated. |
 | `INVENTOR_MCP_SESSION=<tag>` | Optional session label written into each trace record. |
 
 > **Security note:** `inventor_run_script` executes arbitrary Python with the server's permissions, i.e. full access to your machine, not just Inventor. Only connect this server to clients you trust, or set `INVENTOR_MCP_DISABLE_SCRIPT=1`.
+
+### Troubleshooting Inventor connections
+
+Open Inventor normally, finish any sign-in prompts and set the variable in the MCP server's environment before restarting the server. For example, in PowerShell:
+
+```powershell
+$env:INVENTOR_MCP_ATTACH_ONLY = "1"
+.venv\Scripts\python.exe inventor_mcp.py
+```
+
+For a client-managed server, add `"env": {"INVENTOR_MCP_ATTACH_ONLY": "1"}` to its server entry. Check the connection with `inventor_get_status`.
+
+- **0x800401E3** means no active registration was available to this caller. Check that both processes use the same Windows user, session and integrity level. Attach-only mode returns immediately without trying to launch Inventor.
+- **0x80080005** indicates server execution failure. Check for pending dialogs, DistributedCOM event 10010 and licensing messages such as SERVICE 22. These events alone do not establish a cause. Avoid repeated launches or terminating processes with unsaved work.
+- **`KeyError: '_dispobj_'`** during early binding triggers dynamic wrapping of the same IDispatch. If attachment still fails, check the Python, pywin32 and Inventor type library versions. This error alone does not establish cache corruption.
 
 ### Using with Claude Desktop / Cowork
 
@@ -112,6 +128,12 @@ Occurrences whose names match `name_filter` (regex, default `screw|pin|washer`) 
 
 ## Testing
 
+Run the mocked connection tests on Windows without launching Inventor:
+
+```powershell
+.venv\Scripts\python.exe -m unittest discover -s tests -p test_connection.py
+```
+
 Run both tests against a real Inventor before every push (or before opening a pull request):
 
 ```powershell
@@ -123,7 +145,7 @@ Run both tests against a real Inventor before every push (or before opening a pu
 
 ## Architecture notes
 
-- `inventor/connection.py` manages the connection to `Inventor.Application`, re-initializing COM per call to stay safe across the multi-threaded calls an MCP server can receive. Inventor's COM server is *single-use*: every `CreateObject`/`Dispatch("Inventor.Application")` starts a **new** Inventor process. The connection layer therefore always attaches through the Running Object Table first (`GetActiveObject`) and creates an instance only when none exists, under a named mutex. At import time it only loads the type library so `win32com.client.constants` is populated, without starting Inventor.
+- `inventor/connection.py` initializes COM per thread and obtains a fresh proxy for each call. Only `MK_E_UNAVAILABLE` from ROT lookup permits automatic startup. An error after acquiring an object never triggers another launch. At import time the server only loads the type library to populate `win32com.client.constants`.
 - `inventor/registry.py` tracks sketch entities and other COM object references by an opaque `entity_id` string, so tool calls can refer back to objects created in earlier calls without re-querying geometry.
 - `inventor/helpers.py` and `inventor/units.py` provide shared geometry helpers and millimeter/centimeter unit conversions (Inventor's API is internally in centimeters).
 - Several feature/sketch collections in Inventor's COM type library are wrapped with `win32com.client.dynamic.Dispatch` rather than the early-bound gencache proxy, working around a `gen_py` cache staleness issue observed with certain collections (e.g. `CoilFeatures`, `SweepFeatures`, `LoftFeatures`, `CombineFeatures`).

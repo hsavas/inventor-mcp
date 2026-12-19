@@ -17,16 +17,18 @@ YENI DAVRANIS
    yuklenir ki win32com.client.constants dolsun.
 2. Ilk tool cagrisinda once ROT'taki calisan Inventor'a baglanilir
    (kullanicinin kendi actigi Inventor dahil).
-3. Hic yoksa, makine genelinde bir mutex altinda TEK bir Inventor baslatilir
+3. Hic yoksa ve baslatmaya izin veriliyorsa, oturum mutex'i altinda Inventor baslatilir
    ve ROT'a biz kaydederiz. Boylece ayni surecin diger thread'leri ve diger
    MCP surecleri ayni Inventor'a baglanir.
 """
 
+import os
 import threading
 import winreg
 
 import pythoncom
 import pywintypes
+import winerror
 import win32api
 import win32com.client
 import win32com.client.gencache
@@ -41,15 +43,41 @@ MUTEX_NAME = "Local\\inventor_mcp_launch"
 MUTEX_TIMEOUT_MS = 180_000  # baska surec Inventor'u acarken en fazla bu kadar bekle
 
 _thread_lock = threading.Lock()
+_thread_state = threading.local()
 _rot_cookie = None  # biz kaydettiysek ROT kaydinin cookie'si
 _launched_app = None  # baslattigimiz instance (ROT kaydini canli tutmak icin)
 
 
-def _co_init() -> None:
+class _Apartment:
+    """Keep COM initialized for the lifetime of this thread's proxies."""
+
+    def __init__(self):
+        self.owned = False
+        try:
+            pythoncom.CoInitializeEx(pythoncom.COINIT_APARTMENTTHREADED)
+        except pythoncom.com_error as exc:
+            if exc.hresult != winerror.RPC_E_CHANGED_MODE:
+                raise
+        else:
+            self.owned = True
+
+    def __del__(self):
+        if self.owned:
+            pythoncom.CoUninitialize()
+
+
+def _connection_error(stage, exc):
+    code = f" 0x{exc.hresult & 0xFFFFFFFF:08X}" if isinstance(exc, pywintypes.com_error) else ""
+    return RuntimeError(f"Inventor {stage} failed ({type(exc).__name__}{code}): {exc}")
+
+
+def _wrap_dispatch(disp):
     try:
-        pythoncom.CoInitialize()
-    except pythoncom.com_error:
-        pass  # zaten bu thread'de initialize edilmis (S_FALSE)
+        return win32com.client.gencache.EnsureDispatch(disp)
+    except KeyError as exc:
+        if exc.args != ("_dispobj_",):
+            raise
+        return win32com.client.dynamic.Dispatch(disp)
 
 
 def _typelib_version() -> tuple[int, int]:
@@ -75,19 +103,25 @@ def _ensure_typelib() -> None:
         pass
 
 
-def _get_running():
-    """ROT'taki calisan Inventor'a bu thread icin early-bound proxy; yoksa None."""
+def _get_running(*, attach_only=False):
     try:
         obj = pythoncom.GetActiveObject(PROG_ID)
-    except pywintypes.com_error:
-        return None
+    except pywintypes.com_error as exc:
+        if exc.hresult != winerror.MK_E_UNAVAILABLE:
+            raise _connection_error("ROT lookup", exc) from exc
+        if not attach_only:
+            return None
+        raise RuntimeError(
+            "Inventor ROT lookup failed (0x800401E3). INVENTOR_MCP_ATTACH_ONLY "
+            "prevents startup. Open Inventor in the same user session and integrity level."
+        ) from exc
     try:
         disp = obj.QueryInterface(pythoncom.IID_IDispatch)
-        app = win32com.client.gencache.EnsureDispatch(disp)
+        app = _wrap_dispatch(disp)
         _ = app.SoftwareVersion  # olu (kapatilmis) kayitlari ele
         return app
-    except pywintypes.com_error:
-        return None
+    except (pywintypes.com_error, KeyError, TypeError, AttributeError) as exc:
+        raise _connection_error("attachment", exc) from exc
 
 
 def _launch_and_register():
@@ -96,7 +130,7 @@ def _launch_and_register():
 
     # DispatchEx her zaman yeni surec acar - burada istenen tam olarak bu.
     raw = win32com.client.DispatchEx(PROG_ID)
-    app = win32com.client.gencache.EnsureDispatch(raw._oleobj_)
+    app = _wrap_dispatch(raw._oleobj_)
     app.Visible = True
 
     _launched_app = app
@@ -104,7 +138,11 @@ def _launch_and_register():
     # Inventor genelde acilisi bitince kendini ROT'a kaydeder. Kaydetmediyse
     # (otomasyon modu) biz kaydederiz; basarisiz olursa da baglanti calisir,
     # sadece diger sureclerin ayni instance'i bulmasi o kayda baglidir.
-    if _get_running() is None:
+    try:
+        pythoncom.GetActiveObject(PROG_ID)
+    except pywintypes.com_error as exc:
+        if exc.hresult != winerror.MK_E_UNAVAILABLE:
+            return app
         if _rot_cookie is not None:
             try:
                 pythoncom.RevokeActiveObject(_rot_cookie)
@@ -126,23 +164,31 @@ def get_app():
 
     FastMCP her tool cagrisini farkli bir thread'de calistirabilir. COM
     pointer'larini thread'ler arasi paylasmiyoruz: her cagrida bu thread icin
-    CoInitialize yapip ROT'tan taze bir proxy aliyoruz.
+    ROT'tan taze bir proxy aliyoruz.
     """
-    _co_init()
+    if not hasattr(_thread_state, "apartment"):
+        _thread_state.apartment = _Apartment()
 
-    app = _get_running()
+    mode = os.environ.get("INVENTOR_MCP_ATTACH_ONLY", "").strip().lower()
+    attach_only = mode in ("1", "true", "yes")
+    app = _get_running(attach_only=attach_only)
     if app is not None:
         return app
 
     with _thread_lock:
         mutex = win32event.CreateMutex(None, False, MUTEX_NAME)
         try:
-            win32event.WaitForSingleObject(mutex, MUTEX_TIMEOUT_MS)
+            result = win32event.WaitForSingleObject(mutex, MUTEX_TIMEOUT_MS)
+            if result not in (win32event.WAIT_OBJECT_0, win32event.WAIT_ABANDONED):
+                raise RuntimeError(f"Inventor launch mutex wait failed ({result}). Startup skipped.")
             try:
                 # Beklerken baska thread/surec baslatip kaydetmis olabilir.
                 app = _get_running()
                 if app is None:
-                    app = _launch_and_register()
+                    try:
+                        app = _launch_and_register()
+                    except (pywintypes.com_error, KeyError, TypeError, AttributeError) as exc:
+                        raise _connection_error("automatic startup", exc) from exc
                 return app
             finally:
                 win32event.ReleaseMutex(mutex)
